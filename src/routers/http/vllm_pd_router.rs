@@ -15,11 +15,12 @@ use axum::{
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
+use futures::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 /// vLLM PD Router that extends PDRouter with vLLM-specific request handling
@@ -43,6 +44,22 @@ pub struct VllmPDRouter {
     profiling_tasks: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
     /// Intra-node data parallel size for DP-aware routing (automatically enabled when > 1)
     intra_node_data_parallel_size: usize,
+}
+
+struct LoadGuard {
+    prefill: Arc<dyn Worker>,
+    decode: Arc<dyn Worker>,
+    decremented: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for LoadGuard {
+    fn drop(&mut self) {
+        if !self.decremented.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.prefill.decrement_load();
+            self.decode.decrement_load();
+            debug!("Decremented load for vLLM workers on stream drop");
+        }
+    }
 }
 
 impl VllmPDRouter {
@@ -152,7 +169,8 @@ impl VllmPDRouter {
     }
 
     /// Convert service discovery instances to Worker objects for policy selection
-    fn instances_to_workers(instances: &[(String, String)]) -> Vec<Arc<dyn Worker>> {
+    /// Uses persistent workers from registry if available, otherwise creates new ones
+    fn instances_to_workers(&self, instances: &[(String, String)], is_prefill: bool) -> Vec<Arc<dyn Worker>> {
         instances
             .iter()
             .map(|(http_addr, _zmq_addr)| {
@@ -162,7 +180,45 @@ impl VllmPDRouter {
                     } else {
                         format!("http://{}", http_addr)
                     };
-                Arc::new(BasicWorker::new(full_url, WorkerType::Regular)) as Arc<dyn Worker>
+
+                // Check if worker already exists in registry
+                if let Some(worker) = self.pd_router.worker_registry.get_by_url(&full_url) {
+                    worker
+                } else {
+                    // Create new persistent worker
+                    let worker_type = if is_prefill {
+                        // We don't have bootstrap port info from simple discovery, assume None
+                        WorkerType::Prefill {
+                            bootstrap_port: None,
+                        }
+                    } else {
+                        WorkerType::Decode
+                    };
+
+                    let worker = Arc::new(BasicWorker::new(full_url.clone(), worker_type.clone()));
+                    let worker_arc = worker as Arc<dyn Worker>;
+
+                    // Register worker so it persists and state is tracked
+                    self.pd_router.worker_registry.register(worker_arc.clone());
+
+                    // Also initialize in policy if needed (e.g. for CacheAware tree creation)
+                    let policy = if is_prefill {
+                        self.policy_registry.get_prefill_policy()
+                    } else {
+                        self.policy_registry.get_decode_policy()
+                    };
+
+                    // Try to notify policy - CacheAware needs explicit add for some internal state?
+                    // Actually CacheAware builds trees lazily in select_worker, but good to be explicit if possible.
+                    if policy.name() == "cache_aware" {
+                         if let Some(cache_aware) = policy.as_any().downcast_ref::<crate::policies::CacheAwarePolicy>() {
+                             cache_aware.add_worker(&*worker_arc);
+                         }
+                    }
+
+                    debug!("Created and registered new vLLM worker: {} ({:?})", full_url, worker_type);
+                    worker_arc
+                }
             })
             .collect()
     }
@@ -173,13 +229,13 @@ impl VllmPDRouter {
         instances: &[(String, String)],
         is_prefill: bool,
         request_text: Option<&str>,
-    ) -> Option<usize> {
+    ) -> Option<(usize, Arc<dyn Worker>)> {
         if instances.is_empty() {
             return None;
         }
 
         // Convert instances to workers for policy selection
-        let workers = Self::instances_to_workers(instances);
+        let workers = self.instances_to_workers(instances, is_prefill);
 
         // Get the appropriate policy
         let policy = if is_prefill {
@@ -189,7 +245,7 @@ impl VllmPDRouter {
         };
 
         // Use policy to select worker
-        policy.select_worker(&workers, request_text)
+        policy.select_worker(&workers, request_text).map(|idx| (idx, workers[idx].clone()))
     }
 
     /// Process vLLM request using pure service discovery
@@ -226,9 +282,9 @@ impl VllmPDRouter {
         let request_text = serde_json::to_string(&request_json).ok();
         let request_str = request_text.as_deref();
 
-        let prefill_idx =
+        let (prefill_idx, prefill_worker) =
             match self.select_worker_with_policy(&prefill_instances, true, request_str) {
-                Some(idx) => idx,
+                Some(res) => res,
                 None => {
                     return (
                         axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -238,9 +294,9 @@ impl VllmPDRouter {
                 }
             };
 
-        let decode_idx = match self.select_worker_with_policy(&decode_instances, false, request_str)
+        let (decode_idx, decode_worker) = match self.select_worker_with_policy(&decode_instances, false, request_str)
         {
-            Some(idx) => idx,
+            Some(res) => res,
             None => {
                 return (
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -252,6 +308,10 @@ impl VllmPDRouter {
 
         let (prefill_http, prefill_zmq) = &prefill_instances[prefill_idx];
         let (decode_http, decode_zmq) = &decode_instances[decode_idx];
+
+        // Increment load on workers
+        prefill_worker.increment_load();
+        decode_worker.increment_load();
 
         let prefill_policy_name = self.policy_registry.get_prefill_policy().name();
         let decode_policy_name = self.policy_registry.get_decode_policy().name();
@@ -267,7 +327,7 @@ impl VllmPDRouter {
         );
 
         // Process two-stage vLLM request with discovered endpoints
-        match self
+        let result = self
             .process_vllm_two_stage_request_discovered(
                 request_json,
                 prefill_http,
@@ -276,14 +336,65 @@ impl VllmPDRouter {
                 decode_zmq,
                 path,
             )
-            .await
-        {
+            .await;
+
+        match result {
             Ok(response) => {
                 debug!("Two-stage processing completed successfully");
-                response
+                // Note: For non-streaming responses, we should decrement load here.
+                // For streaming responses, we need to ensure load is decremented when stream ends.
+                // Currently process_vllm_two_stage_request_discovered returns a raw Response.
+                // We need to check if it is streaming or wrap it.
+                // However, without rewriting process_vllm_two_stage_request_discovered to handle streams specially,
+                // we can't easily hook into the stream end.
+
+                // HACK: For now, we decrement efficiently for non-streaming.
+                // For streaming, we are leaking load if we just decrement here (it would be too early).
+                // BUT process_vllm_two_stage_request_discovered does NOT currently return a stream wrapper that manages load?
+                // It returns `decode_response` body directly or merged body.
+
+                // We must inspect if the response is streaming (SSE).
+                let headers = response.headers();
+                let is_streaming = headers.get("content-type")
+                    .and_then(|h| h.to_str().ok())
+                    .map(|s| s.contains("text/event-stream"))
+                    .unwrap_or(false);
+
+                if is_streaming {
+                     // We need to wrap the body to decrement load on drop/finish.
+                     // This requires rebuilding the response.
+                     let (parts, body) = response.into_parts();
+
+                     let guard = Arc::new(LoadGuard {
+                         prefill: prefill_worker.clone(),
+                         decode: decode_worker.clone(),
+                         decremented: std::sync::atomic::AtomicBool::new(false),
+                     });
+
+                     let guard_clone = guard.clone();
+                     let body_stream = body.into_data_stream();
+
+                     // Use map to attach the guard to the stream's lifetime
+                     let wrapped_stream = body_stream.map(move |item| {
+                         let _keep = &guard_clone;
+                         item
+                     });
+
+                     let wrapped_body = Body::from_stream(wrapped_stream);
+
+                     Response::from_parts(parts, wrapped_body)
+                } else {
+                     prefill_worker.decrement_load();
+                     decode_worker.decrement_load();
+                     response
+                }
             }
             Err(e) => {
                 debug!("Two-stage processing failed: {}", e);
+                // Decrement load on error
+                prefill_worker.decrement_load();
+                decode_worker.decrement_load();
+
                 (
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                     format!("Request processing failed: {}", e),
@@ -573,6 +684,14 @@ impl VllmPDRouter {
         decode_worker: Arc<dyn Worker>,
         path: &str,
     ) -> Result<Response, PDRouterError> {
+        // Create LoadGuard to manage worker load
+        // This will strictly ensure load is decremented exactly once when the guard is dropped
+        let guard = Arc::new(LoadGuard {
+            prefill: prefill_worker.clone(),
+            decode: decode_worker.clone(),
+            decremented: std::sync::atomic::AtomicBool::new(false),
+        });
+
         debug!("ENTERED process_vllm_two_stage_request method");
         debug!(
             "Prefill worker: {}, Decode worker: {}, Path: {}",
@@ -769,10 +888,11 @@ impl VllmPDRouter {
                 request_id
             );
         }
-        debug!(
-            "📤 Decode request payload: {}",
-            serde_json::to_string_pretty(&decode_request).unwrap_or_default()
-        );
+        // CHANGED
+        // debug!(
+        //     "📤 Decode request payload: {}",
+        //     serde_json::to_string_pretty(&decode_request).unwrap_or_default()
+        // );
 
         // Start profiling on decode server
         self.start_profiling(&decode_base_url).await;
@@ -888,7 +1008,15 @@ impl VllmPDRouter {
                 }
             }
 
-            let body = Body::from_stream(decode_response.bytes_stream());
+            let stream = decode_response.bytes_stream();
+            // Attach LoadGuard to the stream to ensure load is decremented when stream finishes/drops
+            let guard_clone = guard.clone();
+            let wrapped_stream = stream.map(move |item| {
+                let _keep = &guard_clone;
+                item
+            });
+            let body = Body::from_stream(wrapped_stream);
+            
             response_builder
                 .body(body)
                 .map_err(|e| PDRouterError::NetworkError {
@@ -1076,6 +1204,14 @@ impl RouterTrait for VllmPDRouter {
                 decode_workers.len()
             );
 
+            // Debug worker health status
+            for (i, w) in prefill_workers.iter().enumerate() {
+                 debug!("Chat Prefill worker {}: {} | healthy: {} | cb: {:?}", i, w.url(), w.is_healthy(), w.circuit_breaker().state());
+            }
+            for (i, w) in decode_workers.iter().enumerate() {
+                 debug!("Chat Decode worker {}: {} | healthy: {} | cb: {:?}", i, w.url(), w.is_healthy(), w.circuit_breaker().state());
+            }
+
             if prefill_workers.is_empty() || decode_workers.is_empty() {
                 return (
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -1098,6 +1234,7 @@ impl RouterTrait for VllmPDRouter {
             let prefill_idx = match prefill_policy.select_worker(&prefill_workers, request_str) {
                 Some(idx) => idx,
                 None => {
+                    error!("Chat Prefill policy {} failed to select a worker from {} candidates (healthy subset empty?)", prefill_policy.name(), prefill_workers.len());
                     return (
                         axum::http::StatusCode::SERVICE_UNAVAILABLE,
                         "Prefill policy failed to select a worker".to_string(),
@@ -1109,6 +1246,7 @@ impl RouterTrait for VllmPDRouter {
             let decode_idx = match decode_policy.select_worker(&decode_workers, request_str) {
                 Some(idx) => idx,
                 None => {
+                    error!("Chat Decode policy {} failed to select a worker from {} candidates (healthy subset empty?)", decode_policy.name(), decode_workers.len());
                     return (
                         axum::http::StatusCode::SERVICE_UNAVAILABLE,
                         "Decode policy failed to select a worker".to_string(),
@@ -1119,6 +1257,17 @@ impl RouterTrait for VllmPDRouter {
 
             let prefill_worker = &prefill_workers[prefill_idx];
             let decode_worker = &decode_workers[decode_idx];
+
+            // Increment load on workers before processing
+            prefill_worker.increment_load();
+            decode_worker.increment_load();
+            debug!(
+                "Incremented load for workers: prefill={} (load={}), decode={} (load={})",
+                prefill_worker.url(),
+                prefill_worker.load(),
+                decode_worker.url(),
+                decode_worker.load()
+            );
 
             info!(
                 "Selected prefill={} [policy:{}], decode={} [policy:{}]",
@@ -1222,6 +1371,14 @@ impl RouterTrait for VllmPDRouter {
                 decode_workers.len()
             );
 
+            // Debug worker health status
+            for (i, w) in prefill_workers.iter().enumerate() {
+                 debug!("Completion Prefill worker {}: {} | healthy: {} | cb: {:?}", i, w.url(), w.is_healthy(), w.circuit_breaker().state());
+            }
+            for (i, w) in decode_workers.iter().enumerate() {
+                 debug!("Completion Decode worker {}: {} | healthy: {} | cb: {:?}", i, w.url(), w.is_healthy(), w.circuit_breaker().state());
+            }
+
             if prefill_workers.is_empty() || decode_workers.is_empty() {
                 return (
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -1244,6 +1401,7 @@ impl RouterTrait for VllmPDRouter {
             let prefill_idx = match prefill_policy.select_worker(&prefill_workers, request_str) {
                 Some(idx) => idx,
                 None => {
+                    error!("Prefill policy {} failed to select a worker from {} candidates (healthy subset empty?)", prefill_policy.name(), prefill_workers.len());
                     return (
                         axum::http::StatusCode::SERVICE_UNAVAILABLE,
                         "Prefill policy failed to select a worker".to_string(),
@@ -1255,6 +1413,7 @@ impl RouterTrait for VllmPDRouter {
             let decode_idx = match decode_policy.select_worker(&decode_workers, request_str) {
                 Some(idx) => idx,
                 None => {
+                    error!("Decode policy {} failed to select a worker from {} candidates (healthy subset empty?)", decode_policy.name(), decode_workers.len());
                     return (
                         axum::http::StatusCode::SERVICE_UNAVAILABLE,
                         "Decode policy failed to select a worker".to_string(),
@@ -1265,6 +1424,17 @@ impl RouterTrait for VllmPDRouter {
 
             let prefill_worker = &prefill_workers[prefill_idx];
             let decode_worker = &decode_workers[decode_idx];
+
+            // Increment load on workers before processing
+            prefill_worker.increment_load();
+            decode_worker.increment_load();
+            debug!(
+                "Incremented load for workers: prefill={} (load={}), decode={} (load={})",
+                prefill_worker.url(),
+                prefill_worker.load(),
+                decode_worker.url(),
+                decode_worker.load()
+            );
 
             info!(
                 "Selected prefill={} [policy:{}], decode={} [policy:{}]",

@@ -251,9 +251,11 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
                 .map(|w| (w.url().to_string(), w.load()))
                 .collect();
 
+            let pool_type = workers.first().map(|w| format!("{:?}", w.worker_type())).unwrap_or_else(|| "Unknown".to_string());
+
             debug!(
-                "Load balancing triggered | max: {} | min: {} | workers: {:?}",
-                max_load, min_load, worker_loads
+                "Load balancing triggered | max: {} | min: {} | workers: {:?} | pool_type: {}",
+                max_load, min_load, worker_loads, pool_type
             );
 
             RouterMetrics::record_load_balancing_event();
@@ -290,6 +292,9 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         // Use cache-aware routing when balanced
         let text = request_text.unwrap_or("");
 
+        // Helper specifically for balanced block just in case
+        let pool_type = workers.first().map(|w| format!("{:?}", w.worker_type())).unwrap_or_else(|| "Unknown".to_string());
+
         if let Ok(mut trees) = self.trees.lock() {
             let mut best_match_idx: Option<usize> = None;
             let mut best_match_rate: f32 = 0.0;
@@ -297,25 +302,27 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             // Find best match across all models
             for (model_id, worker_indices) in &model_workers {
                 let tree = trees.entry(model_id.clone()).or_insert_with(Tree::new);
+                let mut model_candidates_log = Vec::new();
 
-                let (matched_text, matched_worker) = tree.prefix_match(text);
-                let match_rate = if text.is_empty() {
-                    0.0
-                } else {
-                    matched_text.chars().count() as f32 / text.chars().count() as f32
-                };
+                for &idx in worker_indices {
+                    let worker_url = workers[idx].url();
+                    // Use prefix_match_tenant to check each specific worker's match
+                    let matched_txt = tree.prefix_match_tenant(text, worker_url);
+                    let rate = if text.is_empty() {
+                        0.0
+                    } else {
+                        matched_txt.chars().count() as f32 / text.chars().count() as f32
+                    };
 
-                // Check if this model has the best match
-                if match_rate > best_match_rate {
-                    // Find the worker index for this URL
-                    if let Some(idx) = worker_indices
-                        .iter()
-                        .find(|&&idx| workers[idx].url() == matched_worker)
-                    {
-                        best_match_idx = Some(*idx);
-                        best_match_rate = match_rate;
+                    model_candidates_log.push(format!("(URL: {}, rate: {:.4}, load: {})", worker_url, rate, workers[idx].load()));
+
+                    if rate > best_match_rate {
+                         best_match_idx = Some(idx);
+                         best_match_rate = rate;
                     }
                 }
+
+                debug!("[{}] Candidates for model {} | {:?}", pool_type, model_id, model_candidates_log);
             }
 
             // Select worker based on cache threshold
@@ -323,9 +330,11 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
                 best_match_idx,
                 best_match_rate > self.config.cache_threshold,
             ) {
+                debug!("[{}] Cache HIT | Selecting worker index: {} | Rate: {:.4}", pool_type, idx, best_match_rate);
                 RouterMetrics::record_cache_hit();
                 idx
             } else {
+                debug!("[{}] Cache MISS | Best Rate: {:.4} (Threshold: {}) | Finding smallest tree", pool_type, best_match_rate, self.config.cache_threshold);
                 RouterMetrics::record_cache_miss();
 
                 // Find model with smallest tree (most cache capacity)
